@@ -11,7 +11,7 @@
 import { before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
-import sharp from 'sharp';
+import sharp, { type Metadata } from 'sharp';
 import { signAsset, type ParentAsset, type SignAssetOptions } from '../../src/index.ts';
 import { loadFixtureSigningPair, type SigningPair } from './fixtureCert.mts';
 
@@ -31,7 +31,36 @@ const pyramidTiff = (source: Buffer) =>
     .tiff({ compression: 'jpeg', quality: 75, tile: true, tileWidth: 256, tileHeight: 256, pyramid: true })
     .toBuffer();
 
+const image = (width: number, height: number, r: number) =>
+  sharp({ create: { width, height, channels: 3, background: { r, g: 90, b: 140 } } }).jpeg().toBuffer();
+
 const codes = (entries: { code: string }[]) => entries.map((entry) => entry.code);
+
+type Reader = NonNullable<Awaited<ReturnType<C2paNodeModule['Reader']['fromAsset']>>>;
+
+/**
+ * Pulls the thumbnail resource `identifier` out of `reader` and checks it is
+ * a real picture of `source`: a decodable JPEG, fit within 1024px with the
+ * source's aspect ratio, and the source's color (test images are solid fills,
+ * so a thumbnail of anything else -- or a blank one -- fails).
+ */
+async function assertThumbnailOf(reader: Reader, identifier: string | undefined, source: Buffer) {
+  assert.ok(identifier, 'manifest has no thumbnail');
+  const { buffer } = (await reader.resourceToAsset(identifier, { buffer: null })) as { buffer: Buffer | null };
+  assert.ok(buffer?.length, `thumbnail ${identifier} has no data`);
+
+  const [thumb, original] = await Promise.all([sharp(buffer).metadata(), sharp(source).metadata()]);
+  assert.equal(thumb.format, 'jpeg');
+  assert.ok(Math.max(thumb.width!, thumb.height!) <= 1024, `thumbnail is ${thumb.width}x${thumb.height}`);
+  const aspect = (m: Metadata) => m.width! / m.height!;
+  assert.ok(Math.abs(aspect(thumb) - aspect(original)) < 0.01, 'thumbnail must keep the aspect ratio');
+
+  const [thumbStats, sourceStats] = await Promise.all([sharp(buffer).stats(), sharp(source).stats()]);
+  thumbStats.channels.slice(0, 3).forEach((channel, i) => {
+    assert.ok(Math.abs(channel.mean - sourceStats.channels[i]!.mean) < 8, `thumbnail channel ${i} doesn't match the source`);
+  });
+  return thumb;
+}
 
 describe('signAsset', () => {
   let c2pa: C2paNodeModule;
@@ -45,14 +74,14 @@ describe('signAsset', () => {
   const sign = (options: Omit<SignAssetOptions, 'credentials'>, tsaUrl?: string) =>
     signAsset({ ...options, credentials: { ...pair, tsaUrl } });
 
-  const original = (asset: Buffer, mimeType: string, output: SignAssetOptions['output']) =>
+  const original = (asset: Buffer, mimeType: string, output: SignAssetOptions['output'], tsaUrl?: string) =>
     sign({
       asset,
       mimeType,
       intent: { create: CAPTURE },
       actions: [{ action: 'c2pa.created', digitalSourceType: CAPTURE, softwareAgent: 'test' }],
       output
-    });
+    }, tsaUrl);
 
   const derive = (asset: Buffer, mimeType: string, parent: ParentAsset, tsaUrl?: string) =>
     sign({
@@ -64,6 +93,14 @@ describe('signAsset', () => {
       output: 'embedded'
     }, tsaUrl);
 
+  const titleless = (asset: Buffer): Omit<SignAssetOptions, 'credentials'> => ({
+    asset,
+    mimeType: JPEG,
+    intent: { create: CAPTURE },
+    actions: [{ action: 'c2pa.created', digitalSourceType: CAPTURE, softwareAgent: 'test' }],
+    output: 'embedded'
+  });
+
   async function storeOf(asset: Buffer, mimeType: string, manifest?: Buffer) {
     const source = { buffer: asset, mimeType };
     const reader = manifest
@@ -71,7 +108,7 @@ describe('signAsset', () => {
       : await c2pa.Reader.fromAsset(source);
     assert.ok(reader, 'asset has no manifest');
     const store = reader.json();
-    return { store, active: store.manifests![store.active_manifest!]!, results: store.validation_results!.activeManifest! };
+    return { reader, store, active: store.manifests![store.active_manifest!]!, results: store.validation_results!.activeManifest! };
   }
 
   describe('embedded output', () => {
@@ -101,6 +138,16 @@ describe('signAsset', () => {
       assert.equal(active.ingredients![0].active_manifest, undefined);
     });
 
+    it('embeds a thumbnail of the signed image, scaled down to fit 1024px', async () => {
+      const derived = await image(1600, 900, 220);
+      const { reader, active } = await storeOf(
+        (await derive(derived, JPEG, { asset: await image(400, 225, 220), mimeType: JPEG })).asset,
+        JPEG
+      );
+      const thumb = await assertThumbnailOf(reader, active.thumbnail?.identifier, derived);
+      assert.deepEqual([thumb.width, thumb.height], [1024, 576]);
+    });
+
     it('embeds a validated RFC 3161 time-stamp', { skip: !TSA_URL && 'C2PA_TEST_TSA_URL is empty' }, async () => {
       const parent = { asset: await jpeg(320, 30), mimeType: JPEG };
       const { store, active, results } = await storeOf((await derive(await jpeg(160, 30), JPEG, parent, TSA_URL)).asset, JPEG);
@@ -121,6 +168,27 @@ describe('signAsset', () => {
     });
   });
 
+  describe('title', () => {
+    it('records the title in the manifest', async () => {
+      const { active } = await storeOf(
+        (await sign({ ...titleless(await jpeg(160, 110)), title: 'Cat on a Blue Couch' })).asset,
+        JPEG
+      );
+      assert.equal(active.title, 'Cat on a Blue Couch');
+    });
+
+    it('carries the parent manifest title into the ingredient', async () => {
+      const parent = (await sign({ ...titleless(await jpeg(320, 130)), title: 'Original master' })).asset;
+      const { active } = await storeOf((await derive(await jpeg(160, 130), JPEG, { asset: parent, mimeType: JPEG })).asset, JPEG);
+      assert.equal(active.ingredients![0].title, 'Original master');
+    });
+
+    it('leaves the title unset when none is given', async () => {
+      const { active } = await storeOf((await sign(titleless(await jpeg(160, 140)))).asset, JPEG);
+      assert.equal(active.title, undefined);
+    });
+  });
+
   describe('sidecar output', () => {
     it('leaves the asset byte-for-byte unchanged and validates with the returned manifest', async () => {
       const master = await sharp(await jpeg(800, 90)).tiff({ compression: 'jpeg', quality: 90 }).toBuffer();
@@ -132,6 +200,29 @@ describe('signAsset', () => {
       assert.equal(store.validation_state, 'Valid');
       assert.deepEqual(codes(results.failure), EXPECTED_FAILURES);
     });
+
+    it('carries a real thumbnail of a JPEG-compressed TIFF', async () => {
+      // c2pa-rs can't decode YCbCr TIFFs to make its own thumbnail, so this
+      // proves ours is the one that made it into the sidecar.
+      const master = await sharp(await image(900, 600, 40)).tiff({ compression: 'jpeg', quality: 90 }).toBuffer();
+      const { manifest } = await original(master, TIFF, 'sidecar');
+
+      const { reader, active } = await storeOf(master, TIFF, manifest);
+      const thumb = await assertThumbnailOf(reader, active.thumbnail?.identifier, master);
+      assert.deepEqual([thumb.width, thumb.height], [900, 600], 'smaller images are not enlarged');
+    });
+
+    it('carries a validated RFC 3161 time-stamp', { skip: !TSA_URL && 'C2PA_TEST_TSA_URL is empty' }, async () => {
+      const master = await sharp(await image(640, 480, 60)).tiff({ compression: 'jpeg', quality: 90 }).toBuffer();
+      const { asset, manifest } = await original(master, TIFF, 'sidecar', TSA_URL);
+
+      assert.ok(asset.equals(master), 'time-stamping must not touch the asset either');
+      const { store, active, results } = await storeOf(asset, TIFF, manifest);
+      assert.equal(store.validation_state, 'Valid');
+      assert.deepEqual(codes(results.failure), EXPECTED_FAILURES);
+      assert.ok(codes(results.success).includes('timeStamp.validated'), `no timeStamp.validated in ${codes(results.success)}`);
+      assert.ok(active.signature_info?.time, 'signature_info.time must come from the time-stamp');
+    });
   });
 
   describe('Meadow pyramid: sidecar-signed master -> embedded pyramid TIFF', () => {
@@ -140,7 +231,7 @@ describe('signAsset', () => {
     let pyramid: Buffer;
 
     before(async () => {
-      master = await sharp(await jpeg(1200, 160)).tiff({ compression: 'jpeg', quality: 90 }).toBuffer();
+      master = await sharp(await image(1600, 1200, 160)).tiff({ compression: 'jpeg', quality: 90 }).toBuffer();
       masterManifest = (await original(master, TIFF, 'sidecar')).manifest;
       pyramid = (await derive(await pyramidTiff(master), TIFF, { asset: master, mimeType: TIFF, manifest: masterManifest })).asset;
     });
@@ -155,6 +246,23 @@ describe('signAsset', () => {
       assert.equal(ingredient.active_manifest, masterLabel);
       assert.deepEqual(codes(ingredient.validation_results!.activeManifest!.failure), EXPECTED_FAILURES);
       assert.equal(store.validation_state, 'Valid');
+    });
+
+    it("gives the pyramid its own thumbnail and the ingredient the master's", async () => {
+      const masterLabel = (await storeOf(master, TIFF, masterManifest)).store.active_manifest!;
+      const { reader, active } = await storeOf(pyramid, TIFF);
+
+      const thumb = await assertThumbnailOf(reader, active.thumbnail?.identifier, pyramid);
+      assert.deepEqual([thumb.width, thumb.height], [1024, 768]);
+
+      // For a sidecar parent, c2pa-rs stores the ingredient's thumbnail as a
+      // c2pa.thumbnail.ingredient assertion in the pyramid's own claim (an
+      // embedded parent's instead points into the parent's claim). Either way
+      // it must be a real picture of the master.
+      const ingredientThumbnail = active.ingredients![0].thumbnail?.identifier;
+      assert.ok(ingredientThumbnail?.includes(active.label!), `unexpected ingredient thumbnail ${ingredientThumbnail}`);
+      assert.ok(!ingredientThumbnail?.includes(masterLabel));
+      await assertThumbnailOf(reader, ingredientThumbnail, master);
     });
 
     it('carries the chain forward to a JPEG derived from the pyramid', async () => {
@@ -172,7 +280,7 @@ describe('signAsset', () => {
       // it doesn't count the manifest as a page -- the IIIF server reads
       // pyramid levels by page, from a stream, so check each one.
       const { pages } = await sharp(pyramid).metadata();
-      assert.equal(pages, 4, 'the manifest IFD must not be counted as an image page');
+      assert.equal(pages, 4, 'the manifest IFD must not be counted as an image page'); // 1600, 800, 400, 200
       for (let page = 0; page < pages!; page++) {
         const decoded = await Promise.race([
           new Promise<Buffer>((resolve, reject) => {

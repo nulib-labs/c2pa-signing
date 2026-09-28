@@ -9,6 +9,8 @@ export type SignAssetOptions = {
   /** The bytes being signed. */
   asset: Buffer;
   mimeType: string;
+  /** The manifest's `dc:title`, a human-readable name for the asset. */
+  title?: string;
   intent: BuilderIntent;
   /** Recorded in the claim's c2pa.actions assertion. */
   actions: Action[];
@@ -43,11 +45,12 @@ async function addThumbnail(builder: Builder, identifier: string, asset: Buffer)
 
 /** Builds and signs a C2PA manifest for `asset`. Throws on any failure. */
 export async function signAsset(options: SignAssetOptions): Promise<SignAssetResult> {
-  const { asset, mimeType, intent, actions, parent, output, credentials } = options;
+  const { asset, mimeType, title, intent, actions, parent, output, credentials } = options;
   const c2pa = await loadC2paNode();
 
   const thumbnailIdentifier = `urn:uuid:${randomUUID()}`;
   const builder = await c2pa.Builder.withJsonAsync({
+    ...(title ? { title } : {}),
     thumbnail: { identifier: thumbnailIdentifier, format: 'image/jpeg' }
   });
   await addThumbnail(builder, thumbnailIdentifier, asset);

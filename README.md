@@ -41,6 +41,7 @@ const credentials = {
 // A preservation master: sidecar output leaves the asset byte-for-byte unchanged.
 const { manifest: sidecar } = await signAsset({
   asset: master, mimeType: 'image/tiff',
+  title: 'Cat on a Blue Couch', // optional; recorded as the manifest's dc:title
   intent: { create: 'http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture' },
   actions: [{ action: 'c2pa.created', digitalSourceType: 'http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture' }],
   output: 'sidecar',
@@ -59,6 +60,8 @@ const { asset: pyramid } = await signAsset({
 ```
 
 For a parent with an embedded manifest, omit `parent.manifest`; the chain is read from the parent's bytes.
+
+A derivative's ingredient takes its title from the parent's manifest, falling back to `parent.title`.
 
 `signAsset()` throws on any failure — including an unreachable or refusing TSA, so a time-stamp is never silently
 dropped. Whether to fall back to an unsigned asset is the caller's decision. Everything is buffers in, buffers out;
