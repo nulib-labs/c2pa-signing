@@ -255,13 +255,16 @@ describe('signAsset', () => {
       const thumb = await assertThumbnailOf(reader, active.thumbnail?.identifier, pyramid);
       assert.deepEqual([thumb.width, thumb.height], [1024, 768]);
 
-      // For a sidecar parent, c2pa-rs stores the ingredient's thumbnail as a
-      // c2pa.thumbnail.ingredient assertion in the pyramid's own claim (an
-      // embedded parent's instead points into the parent's claim). Either way
-      // it must be a real picture of the master.
+      // c2pa-rs either points the ingredient's thumbnail into the master's own
+      // claim or stores a copy as c2pa.thumbnail.ingredient in the pyramid's
+      // claim -- both have been observed for sidecar parents (the latter with
+      // these synthetic TIFFs, the former with a real Photoshop-produced one).
+      // Either way it must be a real picture of the master.
       const ingredientThumbnail = active.ingredients![0].thumbnail?.identifier;
-      assert.ok(ingredientThumbnail?.includes(active.label!), `unexpected ingredient thumbnail ${ingredientThumbnail}`);
-      assert.ok(!ingredientThumbnail?.includes(masterLabel));
+      assert.ok(
+        [masterLabel, active.label!].some((label) => ingredientThumbnail?.includes(label)),
+        `unexpected ingredient thumbnail ${ingredientThumbnail}`
+      );
       await assertThumbnailOf(reader, ingredientThumbnail, master);
     });
 
