@@ -1,6 +1,6 @@
 {
   "name": "@nulib/c2pa-signing",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "C2PA content credential signing for NUL: embedded and sidecar manifests with RFC 3161 time-stamps",
   "repository": "https://github.com/nulib/c2pa-signing",
   "author": "Michael B. Klein",
