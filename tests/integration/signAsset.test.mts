@@ -13,7 +13,7 @@ import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
 import sharp, { type Metadata } from 'sharp';
 import { signAsset, type ParentAsset, type SignAssetOptions } from '../../src/index.ts';
-import { loadFixtureSigningPair, type SigningPair } from './fixtureCert.mts';
+import { generateSigningPair, loadFixtureSigningPair, type SigningPair } from './fixtureCert.mts';
 
 type C2paNodeModule = typeof import('@contentauth/c2pa-node');
 
@@ -285,6 +285,25 @@ describe('signAsset', () => {
         assert.ok(codes(results.success).includes('timeStamp.validated'), `no timeStamp.validated in ${codes(results.success)}`);
         assert.ok(active.signature_info?.time, 'claim signature has no time-stamp');
       });
+
+    it('signs the identity with a different credential from the claim', async () => {
+      const identityPair = await generateSigningPair('Test Publisher');
+      const { asset } = await signAsset({
+        asset: await jpeg(200, 90),
+        mimeType: JPEG,
+        intent: { create: CAPTURE },
+        actions: [{ action: 'c2pa.created', digitalSourceType: CAPTURE, softwareAgent: 'test' }],
+        output: 'embedded',
+        credentials: pair,
+        identity: { credentials: identityPair, roles: ['cawg.publisher'] }
+      });
+
+      const { store, active, results } = await storeOf(asset, JPEG);
+      assertValidIdentity(active, results);
+      assert.equal(store.validation_state, 'Valid');
+      assert.equal(identityOf(active)!.signature_info.common_name, 'Test Publisher');
+      assert.equal(active.signature_info?.common_name, 'C2PA Signer', 'the claim must still be signed by the claim credential');
+    });
 
     it('adds no identity assertion unless asked', async () => {
       const { active } = await storeOf((await original(await jpeg(200, 100), JPEG, 'embedded')).asset, JPEG);

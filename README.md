@@ -92,7 +92,8 @@ claims aggregation.
 
 Validators check the identity credential against a CAWG trust list, separate from the C2PA one, and report
 `cawg.x509.credential.untrusted` for a certificate that isn't on it. Reusing the claim-signing certificate works
-but says nothing the claim signature doesn't.
+but says nothing the claim signature doesn't. A self-signed identity certificate is rejected outright
+(`cawg.x509.credential.invalid`); it must be issued by a CA, with the chain in `certificate`.
 
 ### Authenticating to the TSA
 
