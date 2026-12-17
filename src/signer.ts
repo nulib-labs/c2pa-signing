@@ -1,6 +1,7 @@
 import { sign as signRaw } from 'node:crypto';
 import type { C2paNodeModule } from './c2pa-node';
 import { pemToDerCertificates, signClaim } from './cose';
+import { fetchTimeStampToken, type TimeStampRequestOptions } from './rfc3161';
 
 export const DEFAULT_RESERVE_SIZE = 20_000;
 
@@ -11,6 +12,13 @@ export type SigningCredentials = {
   key: string;
   /** RFC 3161 time-stamp authority. Omit to sign without a time-stamp. */
   tsaUrl?: string;
+  /**
+   * Headers for authenticating to the TSA, or a function returning them for
+   * each request. See {@link TimeStampRequestOptions.headers}.
+   */
+  tsaHeaders?: TimeStampRequestOptions['headers'];
+  /** A `fetch` to make TSA requests with, e.g. for mutual TLS. */
+  tsaFetch?: TimeStampRequestOptions['fetch'];
   /** Bytes reserved for the COSE signature, including any time-stamp token. */
   reserveSize?: number;
 };
@@ -23,8 +31,10 @@ export type SigningCredentials = {
  * never time-stamped. See cose.ts.
  */
 export function createSigner(c2pa: C2paNodeModule, credentials: SigningCredentials) {
-  const { certificate, key, tsaUrl, reserveSize = DEFAULT_RESERVE_SIZE } = credentials;
+  const { certificate, key, tsaUrl, tsaHeaders, tsaFetch, reserveSize = DEFAULT_RESERVE_SIZE } = credentials;
   const certificates = pemToDerCertificates(certificate);
+  const fetchToken = (url: string, message: Buffer) =>
+    fetchTimeStampToken(url, message, { headers: tsaHeaders, fetch: tsaFetch });
   return c2pa.CallbackSigner.newSigner(
     { alg: 'es256', certs: [Buffer.from(certificate)], reserveSize, directCoseHandling: true },
     async (claim: Buffer) =>
@@ -33,6 +43,7 @@ export function createSigner(c2pa: C2paNodeModule, credentials: SigningCredentia
         certificates,
         reserveSize,
         tsaUrl: tsaUrl || undefined,
+        fetchToken,
         sign: (toBeSigned) => signRaw('sha256', toBeSigned, { key, dsaEncoding: 'ieee-p1363' })
       })
   );

@@ -3,4 +3,4 @@ export type { ParentAsset } from './ingredient';
 export { createSigner, DEFAULT_RESERVE_SIZE, type SigningCredentials } from './signer';
 export { loadC2paNode, type C2paNodeModule } from './c2pa-node';
 export { signClaim, pemToDerCertificates, type CoseAlgorithm, type CoseSignOptions } from './cose';
-export { fetchTimeStampToken } from './rfc3161';
+export { fetchTimeStampToken, type TimeStampHeaders, type TimeStampRequestOptions } from './rfc3161';

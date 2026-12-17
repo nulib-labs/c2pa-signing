@@ -67,6 +67,48 @@ A derivative's ingredient takes its title from the parent's manifest, falling ba
 dropped. Whether to fall back to an unsigned asset is the caller's decision. Everything is buffers in, buffers out;
 reading from and writing to storage is up to the caller.
 
+### Authenticating to the TSA
+
+Public TSAs such as `timestamp.digicert.com` take anonymous requests. For one that requires credentials, add them
+to `credentials`:
+
+```ts
+const credentials = {
+  certificate, key,
+  tsaUrl: 'https://tsa.example.com',
+
+  // Sent with every time-stamp request: an API key, a bearer token, HTTP Basic...
+  tsaHeaders: { Authorization: `Bearer ${token}` },
+
+  // ...or a function, called for every request, for short-lived or rotated credentials.
+  tsaHeaders: async () => ({ Authorization: `Bearer ${await getToken()}` })
+};
+```
+
+Put HTTP Basic credentials in an `Authorization` header rather than in `tsaUrl`; `fetch` refuses URLs that
+contain credentials. `Content-Type` is always `application/timestamp-query`, and `tsaHeaders` can't override it.
+Error messages include the TSA's URL and HTTP status, never the request headers.
+
+For anything headers can't express, such as a TSA that requires a client certificate (mutual TLS), pass `tsaFetch`, a
+replacement for the global `fetch` used for time-stamp requests. For mutual TLS, use
+[undici](https://github.com/nodejs/undici)'s own `fetch` with an `Agent` carrying the certificate:
+
+```ts
+import { Agent, fetch } from 'undici';
+
+const dispatcher = new Agent({ connect: { cert: clientCertPem, key: clientKeyPem } });
+const credentials = {
+  certificate, key,
+  tsaUrl: 'https://tsa.example.com',
+  tsaFetch: (url, init) => fetch(url, { ...init, dispatcher })
+};
+```
+
+Use undici's `fetch`, not Node's global one: Node bundles its own copy of undici, and an `Agent` from the npm package
+generally doesn't work with it (`invalid onRequestStart method`).
+
+The same options are available on `fetchTimeStampToken(tsaUrl, message, { headers, fetch, timeoutMs })`.
+
 ## Why we build our own COSE signature (and when to stop)
 
 We'd rather let c2pa-rs build the COSE_Sign1 signature. We don't because, in `@contentauth/c2pa-node` 0.9.x, a

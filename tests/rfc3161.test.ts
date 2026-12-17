@@ -82,7 +82,7 @@ describe('fetchTimeStampToken', () => {
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe('https://tsa.example.com');
     expect(init.method).toBe('POST');
-    expect(init.headers).toEqual({ 'Content-Type': 'application/timestamp-query' });
+    expect(new Headers(init.headers).get('content-type')).toBe('application/timestamp-query');
     expect(() => AsnConvert.parse(Buffer.from(init.body as Uint8Array), TimeStampReq)).not.toThrow();
   });
 
@@ -90,5 +90,71 @@ describe('fetchTimeStampToken', () => {
     jest.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('nope', { status: 503 }));
 
     await expect(fetchTimeStampToken('https://tsa.example.com', Buffer.from('m'))).rejects.toThrow(/HTTP 503/);
+  });
+
+  describe('authentication', () => {
+    const granted = () => new Response(new Uint8Array(timeStampResp(PKIStatus.granted, TOKEN)));
+    const sentHeaders = (fetchMock: { mock: { calls: unknown[][] } }, call = 0) =>
+      new Headers((fetchMock.mock.calls[call]![1] as RequestInit).headers);
+
+    it('sends static headers, e.g. an API key', async () => {
+      const fetchMock = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => granted());
+
+      await fetchTimeStampToken('https://tsa.example.com', Buffer.from('m'), {
+        headers: { Authorization: 'Bearer secret-token', 'X-Api-Key': 'abc123' }
+      });
+
+      const headers = sentHeaders(fetchMock);
+      expect(headers.get('authorization')).toBe('Bearer secret-token');
+      expect(headers.get('x-api-key')).toBe('abc123');
+      expect(headers.get('content-type')).toBe('application/timestamp-query');
+    });
+
+    it('calls a header function for every request, so credentials can be refreshed', async () => {
+      const fetchMock = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => granted());
+      let n = 0;
+      const headers = jest.fn(async () => ({ Authorization: `Bearer token-${++n}` }));
+
+      await fetchTimeStampToken('https://tsa.example.com', Buffer.from('m'), { headers });
+      await fetchTimeStampToken('https://tsa.example.com', Buffer.from('m'), { headers });
+
+      expect(headers).toHaveBeenCalledTimes(2);
+      expect(sentHeaders(fetchMock, 0).get('authorization')).toBe('Bearer token-1');
+      expect(sentHeaders(fetchMock, 1).get('authorization')).toBe('Bearer token-2');
+    });
+
+    it('never lets caller headers override the RFC 3161 content type', async () => {
+      const fetchMock = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => granted());
+
+      await fetchTimeStampToken('https://tsa.example.com', Buffer.from('m'), {
+        headers: { 'content-type': 'application/json' }
+      });
+
+      expect(sentHeaders(fetchMock).get('content-type')).toBe('application/timestamp-query');
+    });
+
+    it('uses a caller-supplied fetch instead of the global one, e.g. for mutual TLS', async () => {
+      const globalFetch = jest.spyOn(globalThis, 'fetch');
+      const customFetch = jest.fn(async (_url: string | URL | Request, _init?: RequestInit) => granted());
+
+      const token = await fetchTimeStampToken('https://tsa.example.com', Buffer.from('m'), {
+        fetch: customFetch as unknown as typeof fetch
+      });
+
+      expect(token).toEqual(TOKEN_DER);
+      expect(customFetch).toHaveBeenCalledTimes(1);
+      expect(globalFetch).not.toHaveBeenCalled();
+    });
+
+    it('reports a rejected credential without echoing it', async () => {
+      jest.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('denied', { status: 401 }));
+
+      const failure = fetchTimeStampToken('https://tsa.example.com', Buffer.from('m'), {
+        headers: { Authorization: 'Bearer secret-token' }
+      });
+
+      await expect(failure).rejects.toThrow('TSA request to https://tsa.example.com failed: HTTP 401');
+      await expect(failure).rejects.not.toThrow(/secret-token/);
+    });
   });
 });

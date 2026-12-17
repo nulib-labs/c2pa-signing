@@ -39,19 +39,45 @@ export function extractTimeStampToken(response: Buffer): Buffer {
   return Buffer.from(AsnConvert.serialize(timeStampToken));
 }
 
+export type TimeStampHeaders = Record<string, string>;
+
+export type TimeStampRequestOptions = {
+  /**
+   * Extra HTTP headers for the TSA request, typically to authenticate it
+   * (`Authorization`, an API-key header, ...). A function is called for every
+   * request, so it can supply short-lived or rotated credentials.
+   * `Content-Type` is always `application/timestamp-query` and can't be
+   * overridden.
+   */
+  headers?: TimeStampHeaders | (() => TimeStampHeaders | Promise<TimeStampHeaders>);
+  /**
+   * Replaces the global `fetch` for the TSA request -- e.g. one bound to an
+   * undici `Agent` carrying a client certificate, for TSAs that use mutual TLS.
+   */
+  fetch?: typeof globalThis.fetch;
+  timeoutMs?: number;
+};
+
+async function requestHeaders(headers: TimeStampRequestOptions['headers']): Promise<Headers> {
+  const result = new Headers(typeof headers === 'function' ? await headers() : headers);
+  result.set('Content-Type', 'application/timestamp-query');
+  return result;
+}
+
 /** Requests an RFC 3161 time-stamp token over `message` from `tsaUrl`. */
 export async function fetchTimeStampToken(
   tsaUrl: string,
   message: Buffer,
-  timeoutMs = DEFAULT_TIMEOUT_MS
+  { headers, fetch = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS }: TimeStampRequestOptions = {}
 ): Promise<Buffer> {
   const response = await fetch(tsaUrl, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/timestamp-query' },
+    headers: await requestHeaders(headers),
     body: new Uint8Array(buildTimeStampRequest(message)),
     signal: AbortSignal.timeout(timeoutMs)
   });
   if (!response.ok) {
+    // Deliberately omits the request headers, which may carry credentials.
     throw new Error(`TSA request to ${tsaUrl} failed: HTTP ${response.status}`);
   }
   return extractTimeStampToken(Buffer.from(await response.arrayBuffer()));
