@@ -1,9 +1,9 @@
 // COSE_Sign1 construction for C2PA claims, used with c2pa-node's
 // `directCoseHandling` so we control the RFC 3161 time-stamp ourselves.
 //
-// c2pa-node 0.9.x never hands its CallbackSigner's tsaUrl to c2pa-rs's
-// AsyncSigner, so non-direct signing silently omits the time-stamp. In direct
-// mode c2pa-rs passes us the serialized claim and embeds whatever we return
+// Building it here keeps the time-stamp request ours, so it can carry TSA
+// credentials c2pa-node's signer config can't express (see the README). In
+// direct mode c2pa-rs passes us the serialized claim and embeds whatever we return
 // verbatim, skipping its own post-sign verification -- so this mirrors
 // c2pa-rs's `sign_v2_embedded` (sdk/src/crypto/cose/sign.rs) closely:
 //
@@ -51,6 +51,7 @@ export type CoseSignOptions = {
   certificates: Buffer[];
   /** Signs the COSE Sig_structure; must return a raw (P1363 for ECDSA) signature. */
   sign: (toBeSigned: Buffer) => Buffer | Promise<Buffer>;
+  /** Pads the COSE_Sign1 to exactly this many bytes. */
   reserveSize: number;
   tsaUrl?: string;
   fetchToken?: (tsaUrl: string, message: Buffer) => Promise<Buffer>;
@@ -88,7 +89,7 @@ function sigStructure(context: string, protectedBytes: Buffer, payload: Buffer):
  * The claim v2 time-stamp (C2PA "sigTst2") is an RFC 3161 token over the
  * CounterSignature structure of the CBOR-encoded signature bytes.
  */
-async function sigTst2Header(opts: CoseSignOptions, protectedBytes: Buffer, signature: Buffer) {
+async function sigTst2Header(opts: Pick<CoseSignOptions, 'tsaUrl' | 'fetchToken'>, protectedBytes: Buffer, signature: Buffer) {
   if (!opts.tsaUrl) return [];
   const message = sigStructure('CounterSignature', protectedBytes, encodeCbor(signature));
   const token = await (opts.fetchToken || fetchTimeStampToken)(opts.tsaUrl, message);
@@ -126,13 +127,29 @@ export function padToSize(
   throw new Error(`COSE signature does not fit in reserveSize (${size} bytes)`);
 }
 
+async function signDetached(payload: Buffer, opts: Omit<CoseSignOptions, 'reserveSize'>) {
+  const protectedBytes = protectedHeader(opts.alg, opts.certificates);
+  const signature = await opts.sign(sigStructure('Signature1', protectedBytes, payload));
+  const unprotected = await sigTst2Header(opts, protectedBytes, signature);
+  return { protectedBytes, unprotected, signature };
+}
+
 /** Produces the complete, padded COSE_Sign1 that c2pa embeds for `claim`. */
 export async function signClaim(claim: Buffer, opts: CoseSignOptions): Promise<Buffer> {
   if (claimVersion(claim) !== 2) {
     throw new Error('COSE: only C2PA claim v2 is supported for direct signing');
   }
-  const protectedBytes = protectedHeader(opts.alg, opts.certificates);
-  const signature = await opts.sign(sigStructure('Signature1', protectedBytes, claim));
-  const unprotected = await sigTst2Header(opts, protectedBytes, signature);
+  const { protectedBytes, unprotected, signature } = await signDetached(claim, opts);
   return padToSize(protectedBytes, unprotected, signature, opts.reserveSize);
+}
+
+/**
+ * Produces an unpadded COSE_Sign1 over `payload`, detached. This is the
+ * `cawg.x509.cose` signature of a CAWG identity assertion, where `payload` is
+ * the CBOR signer payload -- the same structure as a claim signature, but
+ * c2pa-rs pads the assertion around it rather than expecting an exact size.
+ */
+export async function signPayload(payload: Buffer, opts: Omit<CoseSignOptions, 'reserveSize'>): Promise<Buffer> {
+  const { protectedBytes, unprotected, signature } = await signDetached(payload, opts);
+  return encodeSign1(protectedBytes, unprotected, signature);
 }

@@ -11,6 +11,7 @@ import {
   padToSize,
   pemToDerCertificates,
   signClaim,
+  signPayload,
   type CoseSignOptions
 } from '../src/cose';
 
@@ -158,5 +159,28 @@ describe('signClaim', () => {
 
   it('rejects a reserveSize too small for the signature', async () => {
     await expect(signClaim(CLAIM_V2, options({ reserveSize: 100 }))).rejects.toThrow(/does not fit/);
+  });
+});
+
+describe('signPayload', () => {
+  const PAYLOAD = Buffer.from('any bytes, not a claim');
+
+  it('produces a detached, verifiable, unpadded COSE_Sign1 over arbitrary bytes', async () => {
+    const { protectedBytes, protectedHeader, unprotected, payload, signature } = parseSign1(await signPayload(PAYLOAD, options()));
+
+    expect(protectedHeader).toEqual(new Map<CborValue, CborValue>([[1, -7], [33, [CERT_A, CERT_B]]]));
+    expect(payload).toBeNull();
+    expect(unprotected.size).toBe(0);
+
+    const tbs = encode(['Signature1', protectedBytes, Buffer.alloc(0), PAYLOAD]);
+    expect(verify('sha256', tbs, { key: publicKey, dsaEncoding: 'ieee-p1363' }, signature)).toBe(true);
+  });
+
+  it('time-stamps the signature into sigTst2, still unpadded', async () => {
+    const token = Buffer.from('opaque-timestamp-token');
+    const { unprotected } = parseSign1(
+      await signPayload(PAYLOAD, options({ tsaUrl: 'https://tsa.example.com', fetchToken: async () => token }))
+    );
+    expect(unprotected).toEqual(new Map([['sigTst2', new Map([['tstTokens', [new Map([['val', token]])]]])]]));
   });
 });

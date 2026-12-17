@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { Action, BuilderIntent } from '@contentauth/c2pa-types';
 import sharp from 'sharp';
-import { loadC2paNode, type Builder } from './c2pa-node';
+import { loadC2paNode, type Builder, type C2paNodeModule } from './c2pa-node';
+import { withIdentity, type IdentityOptions } from './identity';
 import { addParentIngredient, type ParentAsset } from './ingredient';
 import { createSigner, type SigningCredentials } from './signer';
 
@@ -23,6 +24,11 @@ export type SignAssetOptions = {
    */
   output: 'embedded' | 'sidecar';
   credentials: SigningCredentials;
+  /**
+   * Adds a CAWG identity assertion: a named actor's own signature over the
+   * manifest's actions and its binding to the asset. Omit for C2PA alone.
+   */
+  identity?: IdentityOptions;
 };
 
 export type SignAssetResult = {
@@ -43,9 +49,14 @@ async function addThumbnail(builder: Builder, identifier: string, asset: Buffer)
   await builder.addResource(identifier, { buffer: thumbnail, mimeType: 'image/jpeg' });
 }
 
+async function signerFor(c2pa: C2paNodeModule, credentials: SigningCredentials, identity?: IdentityOptions) {
+  const claimSigner = createSigner(c2pa, credentials);
+  return identity ? withIdentity(c2pa, claimSigner, identity) : claimSigner;
+}
+
 /** Builds and signs a C2PA manifest for `asset`. Throws on any failure. */
 export async function signAsset(options: SignAssetOptions): Promise<SignAssetResult> {
-  const { asset, mimeType, title, intent, actions, parent, output, credentials } = options;
+  const { asset, mimeType, title, intent, actions, parent, output, credentials, identity } = options;
   const c2pa = await loadC2paNode();
 
   const thumbnailIdentifier = `urn:uuid:${randomUUID()}`;
@@ -61,7 +72,7 @@ export async function signAsset(options: SignAssetOptions): Promise<SignAssetRes
 
   const destination: { buffer: Buffer | null } = { buffer: null };
   const manifest = await builder.signAsync(
-    createSigner(c2pa, credentials),
+    await signerFor(c2pa, credentials, identity),
     { buffer: asset, mimeType },
     destination
   );

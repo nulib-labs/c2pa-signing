@@ -7,9 +7,10 @@ iiif-processor can depend on it, but it's maintained for those uses; it isn't a 
 
 It wraps [`@contentauth/c2pa-node`](https://github.com/contentauth/c2pa-js) and adds:
 
-- **RFC 3161 time-stamps that actually get embedded.** c2pa-node 0.9.x drops a `CallbackSigner`'s `tsaUrl`
-  before it reaches c2pa-rs, so this package signs with `directCoseHandling` and builds the COSE_Sign1 (including
-  the `sigTst2` time-stamp) itself.
+- **RFC 3161 time-stamps from TSAs that need authentication.** This package signs with `directCoseHandling` and
+  builds the COSE_Sign1 (including the `sigTst2` time-stamp) itself, so the time-stamp request can carry rotating
+  credentials or a client certificate.
+- **CAWG identity assertions,** naming an actor (such as the publisher) with a second X.509 signature.
 - **Provenance chains that don't skip generations.** `addIngredientFromReader()` attaches the parent's *own*
   first ingredient rather than the parent, so the parentOf ingredient is built by hand.
 - **Sidecar manifests,** both producing them and chaining a derivative to a parent that has one.
@@ -23,8 +24,8 @@ It wraps [`@contentauth/c2pa-node`](https://github.com/contentauth/c2pa-js) and 
 npm install @nulib/c2pa-signing @contentauth/c2pa-node sharp
 ```
 
-c2pa-node is pinned to a narrow range (`~0.9.8`) because the direct COSE signing depends on c2pa-rs's claim v2
-format.
+c2pa-node is pinned to a narrow range (`~0.12.3`) because the direct COSE signing depends on c2pa-rs's claim v2
+format. Versions before 0.12 can't combine direct COSE signing with an identity assertion.
 
 ## Usage
 
@@ -66,6 +67,32 @@ A derivative's ingredient takes its title from the parent's manifest, falling ba
 `signAsset()` throws on any failure — including an unreachable or refusing TSA, so a time-stamp is never silently
 dropped. Whether to fall back to an unsigned asset is the caller's decision. Everything is buffers in, buffers out;
 reading from and writing to storage is up to the caller.
+
+### CAWG identity assertions
+
+Pass `identity` to add a [CAWG identity assertion](https://cawg.io/identity/): a second signature, by an X.509
+credential naming an actor, over the manifest's actions and its binding to the asset. The C2PA claim signature
+says which system produced the manifest; the identity assertion says who stands behind the content.
+
+```ts
+await signAsset({
+  // ...as above
+  credentials,
+  identity: {
+    credentials: { certificate: identityCertificate, key: identityKey }, // same shape as `credentials`
+    roles: ['cawg.publisher'],                 // optional
+    referencedAssertions: ['c2pa.actions']     // optional; this is the default
+  }
+});
+```
+
+The hard binding to the asset is always among the referenced assertions. Give `identity.credentials` a `tsaUrl` to
+time-stamp the identity signature as well. Only the `cawg.x509.cose` signature type is supported, not identity
+claims aggregation.
+
+Validators check the identity credential against a CAWG trust list, separate from the C2PA one, and report
+`cawg.x509.credential.untrusted` for a certificate that isn't on it. Reusing the claim-signing certificate works
+but says nothing the claim signature doesn't.
 
 ### Authenticating to the TSA
 
@@ -109,54 +136,29 @@ generally doesn't work with it (`invalid onRequestStart method`).
 
 The same options are available on `fetchTimeStampToken(tsaUrl, message, { headers, fetch, timeoutMs })`.
 
-## Why we build our own COSE signature (and when to stop)
+## Why we build our own COSE signature
 
-We'd rather let c2pa-rs build the COSE_Sign1 signature. We don't because, in `@contentauth/c2pa-node` 0.9.x, a
-`CallbackSigner` never passes its `tsaUrl` to c2pa-rs, so signatures silently come out **without a time-stamp**. No
-error is raised; the manifest just lacks `signature_info.time` and any `timeStamp.*` validation codes.
+This package sets `directCoseHandling: true` and builds the claim signature itself in `src/cose.ts` (COSE structure,
+`sigTst2` time-stamp, padding to `reserveSize`) and `src/rfc3161.ts` (the TSA request). That code closely follows
+c2pa-rs's `sdk/src/crypto/cose/sign.rs` (`sign_v2_embedded`) and `sigtst.rs` (`add_sigtst_header`). In direct mode
+c2pa-rs embeds our bytes as-is and skips its own verify-after-sign check, so the integration tests' read-back is the
+only check that they're correct.
 
-The cause is in c2pa-js, `packages/c2pa-node/src/neon_signer.rs`:
+It started as a workaround: in `@contentauth/c2pa-node` 0.9.x a `CallbackSigner` never passed its `tsaUrl` to
+c2pa-rs, so signatures silently came out without a time-stamp. That is fixed in 0.12.3, where non-direct signing
+with `tsaUrl` passes this package's time-stamp integration tests. Direct signing remains for two reasons:
 
-- `impl AsyncSigner for NeonCallbackSigner` doesn't override `time_authority_url()` or
-  `timestamp_request_headers()`, so c2pa-rs's defaults return `None`. The async signing path (`builder.signAsync`)
-  asks exactly those methods for the TSA, finds none, and skips the time-stamp.
-- The `tsaUrl` *is* wired into separate `TimeStampProvider` / `AsyncTimeStampProvider` impls, which the signing path
-  doesn't consult, and into the JS `timeAuthorityUrl()` getter. That's why logging `signer.timeAuthorityUrl()` shows
-  the URL even though it's never used.
-- `LocalSigner` does time-stamp, but it only works with the synchronous `builder.sign()`, which blocks the event loop
-  for the whole signing operation, including the network round trip to the TSA.
+- **TSA authentication.** c2pa-node's `CallbackSigner` takes only a static list of `tsaHeaders`. `tsaHeaders` as a
+  function and `tsaFetch` (mutual TLS) need the request to be ours.
+- **Identity assertions.** A c2pa-node credential holder must return a finished COSE_Sign1 whichever way the claim
+  is signed, so `src/cose.ts` is needed for `identity` regardless.
 
-The upstream fix is two methods added to that `AsyncSigner` impl:
+If neither matters any more, set `directCoseHandling: false` in `src/signer.ts`, pass `tsaUrl` in the signer
+config, return the raw signature from the callback, and run `npm run test:integration`.
 
-```rust
-fn time_authority_url(&self) -> Option<String> { self.config.tsa_url.clone() }
-fn timestamp_request_headers(&self) -> Option<Vec<(String, String)>> { self.config.tsa_headers.clone() }
-```
-
-So we set `directCoseHandling: true` and build the signature ourselves in `src/cose.ts` (COSE structure, `sigTst2`
-time-stamp, padding to `reserveSize`) and `src/rfc3161.ts` (the TSA request). That code closely follows c2pa-rs's
-`sdk/src/crypto/cose/sign.rs` (`sign_v2_embedded`) and `sigtst.rs` (`add_sigtst_header`). In direct mode c2pa-rs
-embeds our bytes as-is and skips its own verify-after-sign check, so the integration tests' read-back is the only
-check that they're correct.
-
-As of 2026-09-28 (c2pa-node 0.9.8, c2pa-rs 0.91.0) this was still unfixed on c2pa-js `main`, and we found no open
-c2pa-js issue or PR for it.
-
-### Watch for, then remove
-
-1. **Watch** c2pa-js releases of `@contentauth/c2pa-node` for a change to `NeonCallbackSigner`'s `AsyncSigner` impl
-   in `neon_signer.rs`, or a changelog entry about `CallbackSigner` time-stamps.
-2. **Check** a new version by bumping c2pa-node, setting `directCoseHandling: false` in `src/signer.ts` (keeping
-   `tsaUrl` in the config), and running `npm run test:integration`. The time-stamp test must still find
-   `timeStamp.validated` and `signature_info.time`.
-3. **Remove** `src/cose.ts`, `src/rfc3161.ts`, their unit tests, and the `cbor-x` / `@peculiar/*` dependencies, and
-   update the rationale comment in `src/signer.ts`.
-4. **Keep** the rest. Hand-built ingredients, sidecar `manifest_data` + `validation_results`, and sharp thumbnails
-   work around separate c2pa-rs behavior (see the list at the top) and don't depend on this fix.
-
-Direct signing also ties us to c2pa-rs's claim v2 signature format, which is why `@contentauth/c2pa-node` is pinned
-to `~0.9.8`. If a c2pa-node upgrade breaks the integration tests before the upstream fix lands, check that c2pa-rs
-changes to `sign.rs` / `sigtst.rs` haven't drifted from what `src/cose.ts` builds.
+Direct signing ties us to c2pa-rs's claim v2 signature format, which is why `@contentauth/c2pa-node` is pinned to
+`~0.12.3`. If a c2pa-node upgrade breaks the integration tests, check that c2pa-rs changes to `sign.rs` /
+`sigtst.rs` haven't drifted from what `src/cose.ts` builds.
 
 ## Caveats
 
@@ -165,7 +167,7 @@ changes to `sign.rs` / `sigtst.rs` haven't drifted from what `src/cose.ts` build
   decodes every pyramid level, including from a stream, and the integration tests check that. Strict libtiff tools
   such as `tiffinfo` report `MissingRequired: ImageLength`.
 - **Only C2PA claim v2** is supported, which is what c2pa-node's `Builder` produces.
-- Only **es256** signing is wired up.
+- Only **es256** signing is wired up, for the claim and the identity signature alike.
 
 ## Development
 

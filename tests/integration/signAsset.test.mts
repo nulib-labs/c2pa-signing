@@ -225,6 +225,73 @@ describe('signAsset', () => {
     });
   });
 
+  describe('CAWG identity assertion', () => {
+    // The fixture cert stands in for the identity credential too, so it is
+    // untrusted in both roles.
+    const EXPECTED_IDENTITY_FAILURES = [...EXPECTED_FAILURES, 'cawg.x509.credential.untrusted'];
+    const withIdentity = (asset: Buffer, mimeType: string, output: SignAssetOptions['output'], tsaUrl?: string) =>
+      signAsset({
+        asset,
+        mimeType,
+        intent: { create: CAPTURE },
+        actions: [{ action: 'c2pa.created', digitalSourceType: CAPTURE, softwareAgent: 'test' }],
+        output,
+        credentials: { ...pair, tsaUrl },
+        identity: { credentials: { ...pair, tsaUrl }, roles: ['cawg.publisher'] }
+      });
+
+    type IdentityAssertion = {
+      signer_payload: { referenced_assertions: { url: string }[]; sig_type: string; role?: string[] };
+      signature_info: { common_name?: string };
+    };
+    const identityOf = (active: { assertions?: { label: string; data: unknown }[] }) =>
+      active.assertions!.find(({ label }) => label === 'cawg.identity')?.data as IdentityAssertion | undefined;
+
+    function assertValidIdentity(active: Parameters<typeof identityOf>[0], results: { success: { code: string }[]; failure: { code: string }[] }) {
+      assert.deepEqual(codes(results.failure).sort(), [...EXPECTED_IDENTITY_FAILURES].sort());
+      for (const code of ['cawg.x509.signature.validated', 'cawg.identity.well-formed']) {
+        assert.ok(codes(results.success).includes(code), `no ${code} in ${codes(results.success)}`);
+      }
+      const identity = identityOf(active);
+      assert.ok(identity, 'manifest has no cawg.identity assertion');
+      assert.equal(identity.signer_payload.sig_type, 'cawg.x509.cose');
+      assert.deepEqual(identity.signer_payload.role, ['cawg.publisher']);
+      assert.deepEqual(
+        identity.signer_payload.referenced_assertions.map(({ url }) => url.split('/').pop()).sort(),
+        ['c2pa.actions.v2', 'c2pa.hash.data'],
+        'identity must cover the actions and the hard binding to the asset'
+      );
+      assert.ok(identity.signature_info.common_name, 'identity signature names no signer');
+    }
+
+    it('embeds a validated identity assertion over the actions and the asset binding', async () => {
+      const { store, active, results } = await storeOf((await withIdentity(await jpeg(200, 40), JPEG, 'embedded')).asset, JPEG);
+      assertValidIdentity(active, results);
+      assert.equal(store.validation_state, 'Valid');
+    });
+
+    it('carries a validated identity assertion in a sidecar manifest', async () => {
+      const source = await pyramidTiff(await jpeg(400, 60));
+      const { asset, manifest } = await withIdentity(source, TIFF, 'sidecar');
+      assert.ok(asset.equals(source), 'sidecar output must not modify the asset');
+      const { active, results } = await storeOf(asset, TIFF, manifest);
+      assertValidIdentity(active, results);
+    });
+
+    it('keeps the claim time-stamp, and validates with a time-stamped identity signature',
+      { skip: !TSA_URL && 'C2PA_TEST_TSA_URL is empty' }, async () => {
+        const { active, results } = await storeOf((await withIdentity(await jpeg(200, 80), JPEG, 'embedded', TSA_URL)).asset, JPEG);
+        assertValidIdentity(active, results);
+        assert.ok(codes(results.success).includes('timeStamp.validated'), `no timeStamp.validated in ${codes(results.success)}`);
+        assert.ok(active.signature_info?.time, 'claim signature has no time-stamp');
+      });
+
+    it('adds no identity assertion unless asked', async () => {
+      const { active } = await storeOf((await original(await jpeg(200, 100), JPEG, 'embedded')).asset, JPEG);
+      assert.equal(identityOf(active), undefined);
+    });
+  });
+
   describe('Meadow pyramid: sidecar-signed master -> embedded pyramid TIFF', () => {
     let master: Buffer;
     let masterManifest: Buffer;
